@@ -1,0 +1,2 @@
+# Only needed for the optional Pygame desktop edition (python main.py)
+pygame>=2.5
