@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Skyscrapers board</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden;
+    font-family: "Source Sans Pro", "Segoe UI", system-ui, -apple-system, Helvetica, Arial, sans-serif; }
+  #wrap { position: relative; width: 100%; border-radius: 16px; overflow: hidden; background: #0c0e24;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; width: 100%; touch-action: none; outline: none; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+  .pill { position: absolute; background: rgba(18, 21, 48, .78); color: #eceefb; border: 1px solid #3b4170;
+    border-radius: 999px; padding: 5px 12px; font-size: 13px; line-height: 1.2; backdrop-filter: blur(4px); pointer-events: none; }
+  #hud { top: 10px; left: 10px; display: flex; gap: 12px; font-variant-numeric: tabular-nums; }
+  #hud b { font-weight: 700; color: #ffd460; }
+  #mode { bottom: 10px; left: 10px; }
+  #tip { bottom: 50px; left: 50%; transform: translateX(-50%); white-space: nowrap; transition: opacity .6s; text-align: center; }
+  #toast { top: 54px; left: 50%; transform: translateX(-50%); opacity: 0; transition: opacity .25s; background: rgba(60, 26, 38, .92);
+    border-color: #ff5c68; }
+  #toast.show { opacity: 1; }
+  .tools { position: absolute; right: 10px; top: 8px; display: flex; flex-direction: row; gap: 5px; }
+  .tools button { width: 36px; height: 36px; border-radius: 12px; border: 1px solid #3b4170; background: rgba(18, 21, 48, .82);
+    color: #eceefb; font-size: 18px; line-height: 1; cursor: pointer; padding: 0; touch-action: manipulation; }
+  .tools button:hover { background: rgba(48, 54, 104, .95); border-color: #ffd460; }
+  .tools button:active { transform: scale(.94); }
+  .tools button.txt { font-size: 11px; font-weight: 700; letter-spacing: .02em; }
+  .tools .sep { height: 2px; }
+  @media (max-width: 420px) {
+    .tools { gap: 4px; right: 6px; top: 6px; } .tools button { width: 33px; height: 33px; border-radius: 10px; font-size: 16px; }
+    #hud { top: 8px; left: 6px; gap: 8px; padding: 5px 9px; font-size: 12px; }
+    #mode { font-size: 12px; max-width: calc(100% - 24px); } #tip { font-size: 12px; white-space: normal; width: 80%; }
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv" tabindex="0" aria-label="Skyscrapers board. Tap a cell to change its tower height. Drag to rotate, pinch or scroll to zoom."></canvas>
+  <div class="pill" id="hud"><span id="time">00:00</span><span id="moves">Moves <b>0</b></span></div>
+  <div class="pill" id="mode"></div>
+  <div class="pill" id="tip">Tap a slot to raise a tower &middot; drag to rotate &middot; pinch or scroll to zoom</div>
+  <div class="pill" id="toast"></div>
+  <div class="tools" id="tools">
+    <button id="bRotL" title="Rotate left (Q)" aria-label="Rotate board left">&#8634;</button>
+    <button id="bRotR" title="Rotate right (E)" aria-label="Rotate board right">&#8635;</button>
+    <button id="bZoomIn" title="Zoom in (+)" aria-label="Zoom in">+</button>
+    <button id="bZoomOut" title="Zoom out (-)" aria-label="Zoom out">&minus;</button>
+    <button id="bReset" class="txt" title="Reset view (V)" aria-label="Reset view">FIT</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* ------------------------------------------------------------------------
+   Skyscrapers board: an interactive isometric canvas for Streamlit.
+
+   Talks to Streamlit through the plain postMessage protocol (no build step):
+     <- streamlit:render   {args}            the game state from Python
+     -> setComponentValue  {events:[...]}    taps, undo and hint requests
+   Every event carries an increasing `seq`.  Python replies with `ack` (the last
+   seq it processed) so unacknowledged taps are re-sent and shown optimistically.
+   ------------------------------------------------------------------------ */
+const COLORS = [[96,200,226],[92,168,236],[124,136,244],[170,114,238],[222,110,202],[246,124,152]];
+const GOLD = "#ffd460", GOOD = "#60e08c", BAD = "#ff5c68", MINT = "#78ffc8";
+const HALF_PI = Math.PI / 2;
+const FOOT = 0.43;                         // half size of a tower footprint (cell = 1)
+const EDGE_N = [[0,-1],[1,0],[0,1],[-1,0]];  // outward normals of footprint edges
+const CORNERS = [[-1,-1],[1,-1],[1,1],[-1,1]];
+
+const wrap = document.getElementById("wrap");
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const $ = id => document.getElementById(id);
+
+let A = null;                 // latest args from Python
+let n = 5, pid = null;
+let grid = [], disp = [];     // grid = target heights, disp = animated heights
+let givens = new Set(), conflicts = new Set(), clues = [];
+let brush = 0, snap = true, locked = false, aiMode = false, won = false;
+let sel = null, hover = null;
+let outbox = [], seq = 0;
+let elapsed = 0, running = false, recvAt = performance.now();
+let focusUntil = 0, lastFocusId = -1, focusCell = null;
+let lastReplayId = null;
+const replay = { active: false, events: [], i: 0, acc: 0, step: 60, grid: [], focus: null };
+const view = { yaw: 0, yawT: 0, zoom: 1, zoomT: 1, px: 0, py: 0, pxT: 0, pyT: 0, hold: false };
+let ctrY = 0, W = 0, H = 0, dpr = 1, tw = 100, dirty = true, hits = [], bgCanvas = null, tipVisible = true;
+
+/* ---------------- Streamlit protocol ---------------- */
+function post(type, data) { window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type }, data), "*"); }
+function setHeight(h) { post("streamlit:setFrameHeight", { height: h }); }
+function flush() { post("streamlit:setComponentValue", { value: { events: outbox.slice(), nonce: Date.now() + Math.random() }, dataType: "json" }); }
+window.addEventListener("message", ev => {
+  if (ev.data && ev.data.type === "streamlit:render") onArgs(ev.data.args || {});
+});
+post("streamlit:componentReady", { apiVersion: 1 });
+
+function blankGrid(v) { return Array.from({ length: n }, () => Array(n).fill(v)); }
+
+function onArgs(a) {
+  const first = A === null;
+  A = a;
+  const newPuzzle = first || a.pid !== pid || a.n !== n;
+  n = a.n; pid = a.pid;
+  if (first) seq = Math.max(seq, a.ack || 0);
+  givens = new Set((a.givens || []).map(c => c[0] + "," + c[1]));
+  conflicts = new Set((a.conflicts || []).map(c => c[0] + "," + c[1]));
+  clues = a.clues || [];
+  brush = a.brush || 0; snap = a.snap !== false; locked = !!a.locked; aiMode = !!a.ai; won = !!a.won;
+  elapsed = a.elapsed || 0; running = !!a.running; recvAt = performance.now();
+
+  outbox = outbox.filter(e => e.seq > (a.ack || 0));
+  const g = a.grid.map(r => r.slice());
+  for (const e of outbox) if (e.kind === "set" && g[e.r] && g[e.r][e.c] !== undefined) g[e.r][e.c] = e.v;
+  grid = g;
+  if (newPuzzle) {
+    disp = grid.map(r => r.slice());
+    sel = null; hover = null; replay.active = false; lastReplayId = a.replay ? a.replay.id : null;
+    resetView(true);
+  }
+  if (a.focus && a.focusId !== lastFocusId) {
+    lastFocusId = a.focusId; focusCell = a.focus; focusUntil = performance.now() + 2200; sel = a.focus;
+  }
+  if (a.replay && a.replay.id !== lastReplayId) startReplay(a.replay);
+  $("moves").innerHTML = "Moves <b>" + (a.moves || 0) + "</b>";
+  updateMode();
+  if (locked) hideTip();
+  resize();
+  dirty = true;
+}
+
+function startReplay(r) {
+  lastReplayId = r.id;
+  replay.active = true; replay.events = r.events; replay.i = 0; replay.acc = 0;
+  replay.step = Math.max(22, Math.min(110, 4200 / Math.max(1, r.events.length)));
+  replay.grid = blankGrid(0);
+  for (const k of givens) { const [rr, cc] = k.split(",").map(Number); replay.grid[rr][cc] = grid[rr][cc]; }
+  disp = replay.grid.map(row => row.slice());
+  sel = null;
+}
+
+function updateMode() {
+  let t;
+  if (locked) t = won ? "Solved! Press New to play again" : "Solver view";
+  else if (brush === 0) t = "Tap a cell to cycle its height";
+  else if (brush < 0) t = "Eraser: tap a cell to clear it";
+  else t = "Placing height " + brush + ": tap a cell";
+  $("mode").textContent = t;
+}
+
+/* ---------------- layout ---------------- */
+function resize() {
+  const w = Math.floor(wrap.clientWidth) || 600;
+  const h = Math.round(Math.max(350, Math.min(600, w * 0.82)));
+  dpr = Math.min(2.5, window.devicePixelRatio || 1);
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr) || W !== w || H !== h) {
+    W = w; H = h;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    cv.style.height = h + "px";
+    makeBackground();
+    setHeight(h);
+  }
+  tw = Math.min(W * 0.95 / (n + 1.3), (H - 56) / (0.5 * n + 1.1 + 0.2 * n));
+  dirty = true;
+}
+new ResizeObserver(() => resize()).observe(wrap);
+
+function makeBackground() {
+  bgCanvas = document.createElement("canvas");
+  const bw = Math.round(W * 1.3), bh = H;
+  bgCanvas.width = bw * dpr; bgCanvas.height = bh * dpr;
+  const b = bgCanvas.getContext("2d");
+  b.scale(dpr, dpr);
+  const g = b.createLinearGradient(0, 0, 0, bh);
+  g.addColorStop(0, "#0c0e24"); g.addColorStop(1, "#46266a");
+  b.fillStyle = g; b.fillRect(0, 0, bw, bh);
+  let s = 4;
+  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  for (let i = 0; i < 90; i++) {
+    b.globalAlpha = 0.3 + rnd() * 0.6; b.fillStyle = "#dfe4ff";
+    b.beginPath(); b.arc(rnd() * bw, rnd() * bh * 0.55, 0.6 + rnd() * 1, 0, 7); b.fill();
+  }
+  b.globalAlpha = 1;
+  let x = 0;
+  while (x < bw) {
+    const w = 28 + rnd() * 44, h = 30 + rnd() * Math.min(140, bh * 0.22);
+    b.fillStyle = "#14122c"; b.fillRect(x, bh - h, w, h);
+    b.fillStyle = "#8a7466";
+    for (let wy = bh - h + 8; wy < bh - 6; wy += 13)
+      for (let wx = x + 5; wx < x + w - 7; wx += 11) if (rnd() < 0.2) b.fillRect(wx, wy, 3, 5);
+    x += w + rnd() * 6;
+  }
+}
+
+/* ---------------- colour helpers ---------------- */
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const rgb = (c, f = 1) => "rgb(" + Math.max(0, Math.min(255, c[0] * f)) + "," + Math.max(0, Math.min(255, c[1] * f)) + "," + Math.max(0, Math.min(255, c[2] * f)) + ")";
+function baseColor(v, style) {
+  let b = COLORS[Math.min(Math.max(v, 1), 6) - 1];
+  if (style === "given") b = mix(b, [170, 184, 208], 0.45);
+  else if (style === "conflict") b = mix(b, [240, 60, 70], 0.62);
+  else if (style === "ai") b = mix(b, [120, 255, 200], 0.35);
+  return b;
+}
+function hash(a, b, c, d) {
+  let h = (a * 374761393 + b * 668265263 + c * 2147483647 + d * 1274126177) | 0;
+  h = (h ^ (h >>> 13)) * 1274126177 | 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/* ---------------- drawing ---------------- */
+function poly(pts, fill, stroke, lw) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw || 1; ctx.lineJoin = "round"; ctx.stroke(); }
+}
+
+function draw(now) {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const off = -0.15 * W + Math.sin(view.yaw) * 0.05 * W;
+  ctx.drawImage(bgCanvas, off, 0, W * 1.3, H);
+
+  const c = Math.cos(view.yaw), s = Math.sin(view.yaw);
+  const rot = (x, y) => [x * c - y * s, x * s + y * c];
+  const Z = view.zoom * tw;
+  const ox = W / 2 + view.px, oy = H / 2 + 18 + view.py + Z * 0.1 * n;
+  ctrY = oy - Z * 0.1 * n;
+  const pr = (p, z) => [ox + (p[0] - p[1]) * 0.5 * Z, oy + (p[0] + p[1]) * 0.25 * Z - z * 0.27 * Z];
+  const half = n / 2;
+  const G = replay.active ? replay.grid : grid;
+  hits = [];
+
+  // slab under the board
+  const sc = CORNERS.map(k => rot(k[0] * half, k[1] * half));
+  const sb = sc.map(p => pr(p, 0)), sd = sc.map(p => pr(p, -0.55));
+  for (let i = 0; i < 4; i++) {
+    const nr = rot(EDGE_N[i][0], EDGE_N[i][1]);
+    if (nr[0] + nr[1] <= 0.001) continue;
+    const f = 0.62 + 0.14 * (nr[1] - nr[0]);
+    poly([sb[i], sb[(i + 1) % 4], sd[(i + 1) % 4], sd[i]], rgb([60, 66, 118], f));
+  }
+
+  // floor tiles
+  const cells = [];
+  for (let r = 0; r < n; r++) for (let q = 0; q < n; q++) {
+    const cen = rot(q + 0.5 - half, r + 0.5 - half);
+    cells.push({ r, q, cen, depth: cen[0] + cen[1] });
+  }
+  for (const k of cells) {
+    const fc = CORNERS.map(o => pr(rot(k.q + 0.5 - half + o[0] * 0.5, k.r + 0.5 - half + o[1] * 0.5), 0));
+    k.floor = fc;
+    const dark = (k.r + k.q) % 2 === 0;
+    poly(fc, dark ? "#282f4e" : "#303860", "#1a1f3a", 1);
+  }
+  poly(sb, null, "#4a5090", 2);
+
+  // towers, back to front
+  cells.sort((a, b) => a.depth - b.depth);
+  const lift = won ? 1 : 0;
+  for (const k of cells) {
+    const { r, q } = k;
+    const v = G[r][q];
+    let h = disp[r][q];
+    const polys = [];
+    if (h > 0.02) {
+      const style = givens.has(r + "," + q) ? "given" : conflicts.has(r + "," + q) ? "conflict" : (aiMode || replay.active) ? "ai" : "normal";
+      const base = baseColor(v || Math.round(h), style);
+      const z0 = lift ? 0.25 * Math.max(0, Math.sin(now * 5 - (r + q) * 0.8)) : 0;
+      const cr = CORNERS.map(o => rot(q + 0.5 - half + o[0] * FOOT, r + 0.5 - half + o[1] * FOOT));
+      const B = cr.map(p => pr(p, z0)), T = cr.map(p => pr(p, z0 + h));
+      for (let i = 0; i < 4; i++) {
+        const nr = rot(EDGE_N[i][0], EDGE_N[i][1]);
+        if (nr[0] + nr[1] <= 0.001) continue;
+        const f = 0.63 + 0.11 * (nr[1] - nr[0]);
+        const col = rgb(base, f);
+        const face = [B[i], B[(i + 1) % 4], T[(i + 1) % 4], T[i]];
+        poly(face, col);
+        polys.push(face);
+        // lit windows
+        const a = B[i], b = B[(i + 1) % 4], hu = 0.27 * Z;
+        const floors = Math.floor(h + 0.001);
+        for (let fl = 0; fl < floors; fl++) for (let wi = 0; wi < 2; wi++) {
+          const u0 = wi ? 0.58 : 0.16, u1 = wi ? 0.84 : 0.42;
+          const y0 = fl * hu + hu * 0.28, y1 = fl * hu + hu * 0.70;
+          const P = (u, yy) => [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u - yy];
+          const lit = hash(r, q, i * 31 + fl, wi + v * 7) < 0.62;
+          poly([P(u0, y0), P(u1, y0), P(u1, y1), P(u0, y1)], lit ? "#ffe28c" : rgb(base, f * 0.55));
+        }
+      }
+      poly(T, rgb(base, 1.12), style === "given" ? GOLD : rgb(base, 1.35), 2);
+      polys.push(T);
+      // height number on the roof
+      const cx = (T[0][0] + T[2][0]) / 2, cy = (T[0][1] + T[2][1]) / 2;
+      ctx.fillStyle = "#181430"; ctx.font = "700 " + Math.max(13, Z * 0.2) + "px Helvetica, Arial, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      if (v) ctx.fillText(String(v), cx, cy + 1);
+    } else {
+      polys.push(k.floor);
+    }
+    hits.push({ r, q, polys });
+    k.h = h; k.base = null;
+  }
+
+  // clue chips on top
+  const dist = 0.95;
+  for (const cl of clues) {
+    const i = cl.i + 0.5 - half;
+    let wx, wy, vx, vy;
+    if (cl.side === "T") { wx = i; wy = -half - dist; vx = 0; vy = 1; }
+    else if (cl.side === "B") { wx = i; wy = half + dist; vx = 0; vy = -1; }
+    else if (cl.side === "L") { wx = -half - dist; wy = i; vx = 1; vy = 0; }
+    else { wx = half + dist; wy = i; vx = -1; vy = 0; }
+    const p = pr(rot(wx, wy), 0);
+    const rv = rot(vx, vy);
+    let dx = (rv[0] - rv[1]) * 0.5, dy = (rv[0] + rv[1]) * 0.25;
+    const m = Math.hypot(dx, dy) || 1; dx /= m; dy /= m;
+    const sz = Math.max(13, Z * 0.27);
+    const fill = cl.st === "ok" ? "#246e46" : cl.st === "bad" ? "#822434" : "#2e345c";
+    const edge = cl.st === "ok" ? GOOD : cl.st === "bad" ? BAD : "#8c96dc";
+    poly([[p[0], p[1] - sz * 0.66], [p[0] + sz, p[1]], [p[0], p[1] + sz * 0.66], [p[0] - sz, p[1]]], fill, edge, 2.5);
+    const ax = p[0] - dx * sz * 1.35, ay = p[1] - dy * sz * 1.35, nx = -dy, ny = dx, al = sz * 0.34;
+    poly([[ax + dx * al, ay + dy * al], [ax - dx * al * 0.2 + nx * al * 0.7, ay - dy * al * 0.2 + ny * al * 0.7],
+          [ax - dx * al * 0.2 - nx * al * 0.7, ay - dy * al * 0.2 - ny * al * 0.7]], edge);
+    ctx.fillStyle = "#f0f2ff"; ctx.font = "700 " + Math.max(12, sz * 0.78) + "px Helvetica, Arial, sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(String(cl.v), p[0], p[1] + 1);
+  }
+
+  // outlines: selection, hover, hint focus, replay focus
+  const outline = (cell, color, lw, extra) => {
+    if (!cell) return;
+    const [r, q] = cell;
+    const h = disp[r][q] || 0;
+    const fc = CORNERS.map(o => rot(q + 0.5 - half + o[0] * 0.46, r + 0.5 - half + o[1] * 0.46));
+    poly(fc.map(p => pr(p, 0)), null, color, lw);
+    if (h > 0.02) poly(fc.map(p => pr(p, h)), null, color, lw);
+  };
+  if (hover && !locked && (!sel || hover[0] !== sel[0] || hover[1] !== sel[1])) outline(hover, "rgba(255,255,255,.55)", 2);
+  if (sel && !locked) outline(sel, GOLD, 3.5);
+  if (focusCell && now * 1000 < focusUntil) {
+    const pulse = 0.5 + 0.5 * Math.sin(now * 9);
+    outline(focusCell, "rgba(120,255,200," + (0.55 + 0.45 * pulse) + ")", 4);
+  }
+  if (replay.active && replay.focus) outline(replay.focus, MINT, 3.5);
+}
+
+/* ---------------- animation step ---------------- */
+function approach(cur, target, k) {
+  const d = target - cur;
+  return Math.abs(d) < 0.0005 ? target : cur + d * k;
+}
+function step(dt, now) {
+  let busy = false;
+  if (!view.hold) {
+    const k = 1 - Math.exp(-dt * 12);
+    for (const [a, b] of [["yaw", "yawT"], ["zoom", "zoomT"], ["px", "pxT"], ["py", "pyT"]]) {
+      if (view[a] !== view[b]) { view[a] = approach(view[a], view[b], k); busy = true; }
+    }
+  }
+  if (replay.active) {
+    replay.acc += dt * 1000;
+    while (replay.acc >= replay.step && replay.i < replay.events.length) {
+      replay.acc -= replay.step;
+      const e = replay.events[replay.i++];
+      replay.grid[e[0]][e[1]] = e[2]; replay.focus = [e[0], e[1]];
+    }
+    if (replay.i >= replay.events.length) { replay.active = false; replay.focus = null; }
+    busy = true;
+  }
+  const G = replay.active ? replay.grid : grid;
+  const k = 1 - Math.exp(-dt * 16);
+  for (let r = 0; r < n; r++) for (let q = 0; q < n; q++) {
+    const t = G[r][q];
+    if (disp[r][q] !== t) { disp[r][q] = approach(disp[r][q], t, k); busy = true; }
+  }
+  if (won) busy = true;
+  if (focusCell && now * 1000 < focusUntil) busy = true;
+  return busy;
+}
+
+let last = performance.now();
+function loop(t) {
+  const dt = Math.min(0.05, (t - last) / 1000); last = t;
+  if (A) {
+    const busy = step(dt, t / 1000);
+    if (busy || dirty) { draw(t / 1000); dirty = false; }
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ---------------- hit testing ---------------- */
+function inPoly(pt, p) {
+  let inside = false;
+  for (let i = 0, j = p.length - 1; i < p.length; j = i++) {
+    const xi = p[i][0], yi = p[i][1], xj = p[j][0], yj = p[j][1];
+    if ((yi > pt[1]) !== (yj > pt[1]) && pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi + 1e-9) + xi) inside = !inside;
+  }
+  return inside;
+}
+function pick(x, y) {
+  for (let i = hits.length - 1; i >= 0; i--) {
+    for (const p of hits[i].polys) if (inPoly([x, y], p)) return [hits[i].r, hits[i].q];
+  }
+  return null;
+}
+
+/* ---------------- game actions ---------------- */
+let toastTimer = null;
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 1600);
+}
+function hideTip() { if (tipVisible) { tipVisible = false; $("tip").style.opacity = "0"; } }
+setTimeout(() => hideTip(), 9000);
+function push(ev) { ev.seq = ++seq; outbox.push(ev); flush(); }
+
+function setCell(r, q, v) {
+  if (grid[r][q] === v) return;
+  grid[r][q] = v;
+  push({ kind: "set", r, c: q, v });
+  if (navigator.vibrate) { try { navigator.vibrate(8); } catch (e) {} }
+  dirty = true;
+}
+function tapCell(cell, button) {
+  if (!cell) return;
+  const [r, q] = cell;
+  sel = [r, q]; hideTip();
+  if (locked) { toast(won ? "Solved! Press New puzzle to play again" : "Press Reset or New puzzle to play"); dirty = true; return; }
+  if (givens.has(r + "," + q)) { toast("That tower is locked"); dirty = true; return; }
+  const cur = grid[r][q];
+  let nv;
+  if (button === 2) nv = 0;
+  else if (brush === 0) nv = (cur + 1) % (n + 1);
+  else if (brush < 0) nv = 0;
+  else nv = cur === brush ? 0 : brush;
+  setCell(r, q, nv);
+}
+function rotateBy(k) { view.hold = false; view.yawT = (snapped(view.yawT)) + k * HALF_PI; hideTip(); dirty = true; }
+function snapped(y) { return Math.round(y / HALF_PI) * HALF_PI; }
+function zoomBy(f, mx, my) {
+  const z0 = view.zoomT, z1 = Math.max(0.6, Math.min(2.6, z0 * f));
+  if (z1 === z0) return;
+  const cx = W / 2, cy = H / 2;
+  if (mx === undefined) { mx = cx; my = cy; }
+  view.pxT = (mx - cx) - ((mx - cx) - view.pxT) * (z1 / z0);
+  view.pyT = (my - cy) - ((my - cy) - view.pyT) * (z1 / z0);
+  view.zoomT = z1; hideTip(); dirty = true;
+  const mxp = W * 0.42 * Math.max(1, z1), myp = H * 0.42 * Math.max(1, z1);
+  view.pxT = Math.max(-mxp, Math.min(mxp, view.pxT)); view.pyT = Math.max(-myp, Math.min(myp, view.pyT));
+}
+function resetView(instant) {
+  view.hold = false;
+  view.yawT = Math.round(view.yaw / (2 * Math.PI)) * 2 * Math.PI; view.zoomT = 1; view.pxT = 0; view.pyT = 0;
+  if (instant) { view.yaw = view.yawT = 0; view.zoom = view.zoomT = 1; view.px = view.pxT = view.py = view.pyT = 0; }
+  dirty = true;
+}
+function clampPan() {
+  const mx = W * 0.42 * Math.max(1, view.zoomT), my = H * 0.42 * Math.max(1, view.zoomT);
+  view.pxT = Math.max(-mx, Math.min(mx, view.pxT)); view.pyT = Math.max(-my, Math.min(my, view.pyT));
+  view.px = Math.max(-mx, Math.min(mx, view.px)); view.py = Math.max(-my, Math.min(my, view.py));
+}
+
+$("bRotL").onclick = () => rotateBy(-1);
+$("bRotR").onclick = () => rotateBy(1);
+$("bZoomIn").onclick = () => zoomBy(1.3);
+$("bZoomOut").onclick = () => zoomBy(1 / 1.3);
+$("bReset").onclick = () => resetView(false);
+
+/* ---------------- pointer gestures ---------------- */
+const ptrs = new Map();
+let down = null, pinch = null;
+const rel = e => { const b = cv.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
+
+cv.addEventListener("pointerdown", e => {
+  cv.focus({ preventScroll: true });
+  try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+  const p = rel(e);
+  ptrs.set(e.pointerId, p);
+  hideTip();
+  if (ptrs.size === 1) {
+    const pan = e.button === 2 || e.shiftKey || e.button === 1;
+    down = { sgn: p[1] < ctrY ? 1 : -1, id: e.pointerId, x0: p[0], y0: p[1], t0: performance.now(), moved: false, button: e.button, mode: pan ? "pan" : "rotate", yaw0: view.yaw, px0: view.px, py0: view.py };
+  } else if (ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()];
+    pinch = { d0: Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, z0: view.zoom, m0: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], px0: view.px, py0: view.py };
+    if (down) { down.moved = true; down.mode = "none"; }
+    view.hold = true;
+  }
+});
+cv.addEventListener("pointermove", e => {
+  const p = rel(e);
+  if (!ptrs.has(e.pointerId)) {
+    if (e.pointerType === "mouse") { const h = pick(p[0], p[1]); if (!hover || !h || h[0] !== hover[0] || h[1] !== hover[1]) { hover = h; dirty = true; } }
+    return;
+  }
+  ptrs.set(e.pointerId, p);
+  if (ptrs.size >= 2 && pinch) {
+    const [a, b] = [...ptrs.values()];
+    const d = Math.hypot(a[0] - b[0], a[1] - b[1]) || 1;
+    const m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    const z = Math.max(0.6, Math.min(2.6, pinch.z0 * d / pinch.d0));
+    const cx = W / 2, cy = H / 2;
+    view.zoom = view.zoomT = z;
+    view.px = view.pxT = (m[0] - cx) - ((pinch.m0[0] - cx) - pinch.px0) * (z / pinch.z0);
+    view.py = view.pyT = (m[1] - cy) - ((pinch.m0[1] - cy) - pinch.py0) * (z / pinch.z0);
+    clampPan(); dirty = true; return;
+  }
+  if (down && e.pointerId === down.id) {
+    const dx = p[0] - down.x0, dy = p[1] - down.y0;
+    if (!down.moved && Math.hypot(dx, dy) > 7) { down.moved = true; cv.classList.add("dragging"); view.hold = true; }
+    if (down.moved && down.mode === "rotate") {
+      view.yaw = view.yawT = down.yaw0 + down.sgn * dx * 0.0095; dirty = true;
+    } else if (down.moved && down.mode === "pan") {
+      view.px = view.pxT = down.px0 + dx; view.py = view.pyT = down.py0 + dy; clampPan(); dirty = true;
+    }
+  }
+});
+function endPointer(e) {
+  const had = ptrs.has(e.pointerId);
+  const p = rel(e);
+  ptrs.delete(e.pointerId);
+  try { cv.releasePointerCapture(e.pointerId); } catch (err) {}
+  if (!had) return;
+  if (ptrs.size < 2) pinch = null;
+  if (down && e.pointerId === down.id) {
+    cv.classList.remove("dragging");
+    if (!down.moved && e.type === "pointerup") {
+      tapCell(pick(p[0], p[1]), down.button === 2 ? 2 : 0);
+    } else if (down.moved && down.mode === "rotate") {
+      view.hold = false; view.yawT = snap ? snapped(view.yaw) : view.yaw;
+    } else if (down.moved) { view.hold = false; }
+    down = null;
+  }
+  if (ptrs.size === 0) { view.hold = false; if (!down) { view.yawT = view.yawT; } }
+  dirty = true;
+}
+cv.addEventListener("pointerup", endPointer);
+cv.addEventListener("pointercancel", endPointer);
+cv.addEventListener("pointerleave", e => { if (e.pointerType === "mouse" && hover && ptrs.size === 0) { hover = null; dirty = true; } });
+cv.addEventListener("contextmenu", e => e.preventDefault());
+cv.addEventListener("dblclick", e => { const p = rel(e); if (!pick(p[0], p[1])) resetView(false); });
+cv.addEventListener("wheel", e => {
+  e.preventDefault();
+  const p = rel(e);
+  zoomBy(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0016)), p[0], p[1]);
+}, { passive: false });
+
+/* ---------------- keyboard ---------------- */
+cv.addEventListener("keydown", e => {
+  const k = e.key;
+  if (!sel) sel = [0, 0];
+  const quad = ((Math.round(view.yawT / HALF_PI) % 4) + 4) % 4;
+  const moveSel = (dx, dy) => {
+    for (let i = 0; i < quad; i++) { const t = dx; dx = -dy; dy = t; }   // follow the board's rotation
+    sel = [Math.max(0, Math.min(n - 1, sel[0] + dy)), Math.max(0, Math.min(n - 1, sel[1] + dx))]; dirty = true;
+  };
+  if (k >= "1" && k <= "9") { if (+k <= n && !locked && !givens.has(sel[0] + "," + sel[1])) setCell(sel[0], sel[1], +k); }
+  else if (k === "0" || k === "Backspace" || k === "Delete" || k === " ") { if (!locked && !givens.has(sel[0] + "," + sel[1])) setCell(sel[0], sel[1], 0); }
+  else if (k === "ArrowLeft") moveSel(-1, 0);
+  else if (k === "ArrowRight") moveSel(1, 0);
+  else if (k === "ArrowUp") moveSel(0, -1);
+  else if (k === "ArrowDown") moveSel(0, 1);
+  else if (k === "Enter") tapCell(sel, 0);
+  else if (k === "q" || k === "Q") rotateBy(-1);
+  else if (k === "e" || k === "E") rotateBy(1);
+  else if (k === "+" || k === "=") zoomBy(1.25);
+  else if (k === "-" || k === "_") zoomBy(0.8);
+  else if (k === "v" || k === "V") resetView(false);
+  else if (k === "u" || k === "U" || ((e.ctrlKey || e.metaKey) && (k === "z" || k === "Z"))) push({ kind: "undo" });
+  else if (k === "h" || k === "H") push({ kind: "hint" });
+  else return;
+  e.preventDefault(); hideTip();
+});
+
+/* ---------------- HUD clock ---------------- */
+setInterval(() => {
+  const s = Math.max(0, elapsed + (running ? (performance.now() - recvAt) / 1000 : 0));
+  const t = String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+  if ($("time").textContent !== t) $("time").textContent = t;
+}, 250);
+</script>
+</body>
+</html>
