@@ -4,8 +4,8 @@ An isometric logic-puzzle game whose rules are modelled as a **Constraint Satisf
 
 **Play online:** `https://skyscrapers-csp.streamlit.app`  
 **Course project:** Artificial Intelligence, Assignment 1 (CSP game)  
-**Author:** Anushka Roy, B.Tech CSE (2025 batch), 3rd semester, Narula Institute of Technology  
-Student code NIT/2025/0441 · Roll no. 127250600016
+**Author:** Sneha Dutta, B.Tech CSE (2025 batch), 3rd semester, Narula Institute of Technology  
+Student code NIT/2025/0925 · Roll no. 127250600051
 
 ![Playing Skyscrapers on a desktop](docs/screenshots/02_desktop_playing.png)
 
